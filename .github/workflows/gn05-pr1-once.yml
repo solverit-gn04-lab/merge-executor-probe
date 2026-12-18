@@ -1,0 +1,102 @@
+name: GN05 single authorized laboratory merge
+on:
+  push:
+    branches: [lab/executor-trusted]
+    paths: ['.github/lab/gn05-pr1-arm.txt']
+permissions: {}
+concurrency:
+  group: gn05-single-pr1-lab
+  cancel-in-progress: false
+jobs:
+  laboratory-app:
+    if: github.repository == 'solverit-gn04-lab/merge-executor-probe' && github.actor == 'crgasparoto-br' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: gn05-executor-isolated
+    steps:
+      - name: Mint a scoped installation token
+        id: installation
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: '6275564'
+          private-key: ${{ secrets.GN05_APP_PRIVATE_KEY }}
+          owner: solverit-gn04-lab
+          repositories: merge-executor-probe
+          permission-contents: write
+          permission-pull-requests: read
+      - name: Verify exact evidence and submit at most one normal merge
+        env:
+          GN05_TOKEN: ${{ steps.installation.outputs.token }}
+          GN05_INSTALLATION: ${{ steps.installation.outputs.installation-id }}
+          GN05_APP: ${{ steps.installation.outputs.app-slug }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          conn = urllib.request.build_opener(NoRedirect())
+          token = os.environ['GN05_TOKEN']
+          repo = 'solverit-gn04-lab/merge-executor-probe'
+          root = '/repos/' + repo
+          head = '738f502b85516094445c175a792deafa32164870'
+          base = '354f79730699e88eb2d438ccde0c2ba98919e14c'
+          def require(ok, label):
+              if not ok:
+                  print('REFUSED:', label)
+                  sys.exit(1)
+          def call(method, route, data=None, signed=False):
+              headers = {'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2026-03-10','User-Agent':'solverit-gn05-lab'}
+              if signed:
+                  headers['Authorization'] = 'Bearer ' + token
+              if data is not None:
+                  headers['Content-Type'] = 'application/json'
+              req = urllib.request.Request('https://api.github.com' + route, data=None if data is None else json.dumps(data).encode(), headers=headers, method=method)
+              try:
+                  with conn.open(req, timeout=12) as response:
+                      print(method, route, response.status, 'request-id', response.headers.get('X-GitHub-Request-Id','unavailable'), 'run', os.environ['GITHUB_RUN_ID'])
+                      return response.status, json.load(response)
+              except urllib.error.HTTPError as error:
+                  print(method, route, error.code, 'request-id', error.headers.get('X-GitHub-Request-Id','unavailable'), 'run', os.environ['GITHUB_RUN_ID'])
+                  return error.code, {}
+              except (OSError, ValueError):
+                  print(method, route, 'UNKNOWN', 'run', os.environ['GITHUB_RUN_ID'])
+                  return 0, {}
+          def get(route, signed=False):
+              code, body = call('GET', route, signed=signed)
+              require(code == 200, route)
+              return body
+          require(os.environ.get('GITHUB_REPOSITORY') == repo and os.environ.get('GITHUB_REF') == 'refs/heads/lab/executor-trusted', 'trusted source')
+          require(os.environ['GN05_INSTALLATION'] == '194281578' and os.environ['GN05_APP'] == 'solverit-gn04-merge-executor', 'approved installation and app')
+          install = get('/installation/repositories?per_page=2', True)
+          require(install.get('total_count') == 1 and [r['id'] for r in install.get('repositories',[])] == [1501343637], 'repository scope')
+          p = get(root+'/pulls/1', True)
+          require(p['state']=='open' and not p['draft'] and not p['merged'] and p['head']['sha']==head and p['base']['sha']==base and p['base']['ref']=='lab/merge-target', 'PR and exact tuple')
+          require(p['head']['repo']['id']==1501343637 and p['base']['repo']['id']==1501343637 and p['mergeable'] is True, 'same repository and viable merge tree')
+          live = get(root+'/git/ref/heads/lab/merge-target')
+          require(live['object']['sha']==base, 'live base')
+          reviews = get(root+'/pulls/1/reviews?per_page=100', True)
+          require(len(reviews)==1 and reviews[0]['id']==6403029998 and reviews[0]['state']=='APPROVED' and reviews[0]['commit_id']==head, 'authorized review unchanged')
+          run = get(root+'/actions/runs/50191450609/attempts/1')
+          require(run['head_sha']==head and run['event']=='pull_request' and run['conclusion']=='success', 'CI run exact')
+          job = get(root+'/actions/jobs/154789553439')
+          require(job['run_id']==50191450609 and job['name']=='gn05-synthetic-quality' and job['conclusion']=='success', 'quality job exact')
+          quality = get(root+'/rulesets/29862495', True)
+          identity = get(root+'/rulesets/29862534', True)
+          require(all(r['enforcement']=='active' and r['conditions']['ref_name']=={'include':['refs/heads/lab/merge-target'],'exclude':[]} for r in (quality,identity)), 'active branch rules')
+          require(quality.get('bypass_actors')==[] and identity.get('bypass_actors')==[{'actor_id':6275564,'actor_type':'Integration','bypass_mode':'pull_request'}] and [r['type'] for r in identity['rules']]==['update'], 'separated controls')
+          checks = [r['parameters'] for r in quality['rules'] if r['type']=='required_status_checks']
+          require(len(checks)==1 and checks[0]['strict_required_status_checks_policy'] and checks[0]['required_status_checks']==[{'context':'gn05-synthetic-quality','integration_id':15368}], 'strict source-pinned check')
+          review_rules = [r['parameters'] for r in quality['rules'] if r['type']=='pull_request']
+          require(len(review_rules)==1 and review_rules[0]['required_approving_review_count']==1 and review_rules[0]['dismiss_stale_reviews_on_push'], 'review rules')
+          code, result = call('PUT', root+'/pulls/1/merge', {'sha':head,'merge_method':'merge'}, True)
+          if code != 200 or result.get('merged') is not True:
+              print('NO RETRY: reconcile the pull request and branch before any other decision')
+              sys.exit(1)
+          merged = get(root+'/pulls/1', True)
+          require(merged['merged'] and merged['merge_commit_sha']==result['sha'] and merged['merged_by']['login']=='solverit-gn04-merge-executor[bot]', 'actor and merge receipt')
+          commit = get(root+'/git/commits/'+result['sha'])
+          require([p['sha'] for p in commit['parents']]==[base,head], 'exact merged parents')
+          print('CONFIRMED laboratory merge:', result['sha'])
+          PY
