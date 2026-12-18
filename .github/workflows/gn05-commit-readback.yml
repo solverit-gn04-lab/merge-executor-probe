@@ -1,0 +1,54 @@
+name: GN05 public commit readback (no merge)
+on:
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn05-commit-readback.yml]
+permissions: {}
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare Actions push metadata with public GitHub commit
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, urllib.request
+          from pathlib import Path
+
+          def require(condition, label):
+              if not condition:
+                  raise SystemExit('INCONCLUSIVE: ' + label)
+
+          def read_commit(sha, parent, only_file):
+              require(bool(re.fullmatch(r'[0-9a-f]{40}', sha)), 'invalid SHA')
+              endpoint = '/repos/solverit-gn04-lab/merge-executor-probe/commits/' + sha
+              req = urllib.request.Request('https://api.github.com' + endpoint,
+                  headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'gn05-readonly-lab'}, method='GET')
+              with urllib.request.urlopen(req, timeout=15) as res:
+                  print('GET', endpoint, res.status, 'request-id', res.headers.get('X-GitHub-Request-Id', 'unavailable'), 'run', os.environ['GITHUB_RUN_ID'])
+                  require(res.status == 200 and not res.headers.get('Link'), 'missing or paginated result')
+                  c = json.load(res)
+              require(c.get('sha') == sha, 'SHA mismatch')
+              require([p.get('sha') for p in c.get('parents', [])] == [parent], 'parent mismatch')
+              require([(f.get('filename'), f.get('status')) for f in c.get('files', [])] == [(only_file, 'added')], 'unexpected file delta')
+              print('CONFIRMED: exactly one added file:', only_file)
+
+          ev = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          require(os.environ['GITHUB_REPOSITORY_ID'] == '1501343637', 'incorrect repository')
+          require(os.environ['GITHUB_EVENT_NAME'] == 'push', 'incorrect event')
+          require(os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'reruns not accepted')
+          require(ev.get('ref') == 'refs/heads/lab/gn05-commit-readback', 'incorrect ref')
+          require(ev.get('created') is False and ev.get('deleted') is False and ev.get('forced') is False, 'not ordinary push')
+          sha = os.environ['GITHUB_SHA']
+          start = '354f79730699e88eb2d438ccde0c2ba98919e14c'
+          require(ev.get('after') == sha and ev.get('before') == start, 'push boundary mismatch')
+          head = ev.get('head_commit')
+          require(isinstance(head, dict) and head.get('id') == sha, 'head commit identity unavailable')
+          fields = [k for k in ('added', 'removed', 'modified') if k in head]
+          print('Action event file-list fields present:', fields)
+          read_commit(sha, start, '.github/workflows/gn05-commit-readback.yml')
+          read_commit('f9aed48b62fe50a9da5c74c059c8cc6e5dc27996', 'f4fb8f52a4fbc38af76664a005524c77e779cd60', '.github/lab/gn05-pr1-arm.txt')
+          require(not fields, 'runner payload differs from documented omission')
+          print('CONFIRMED: push event omits lists; public REST provides the single-file deltas. No merge attempted.')
+          PY
