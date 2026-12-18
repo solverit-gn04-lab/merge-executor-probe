@@ -1,0 +1,160 @@
+name: GN05 recovery observation R1 (no effects)
+on:
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn05-recovery-observation-r1.yml]
+permissions: {}
+jobs:
+  verify-observation-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Run normalized evidence boundary cases
+        shell: bash
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY_ID" = '1501343637'
+          test "$GITHUB_REF" = 'refs/heads/lab/gn05-commit-readback'
+          test "$GITHUB_RUN_ATTEMPT" = '1'
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          cat > observation.py <<'GN05_OBS_EOF'
+          """GN-05 experimental observation only. No network, ledger writes, or send path."""
+          from dataclasses import dataclass
+          from enum import Enum, auto
+          import re
+          
+          class Outcome(Enum):
+              UNKNOWN_READ_ONLY = auto()
+              PRE_SEND_REFUSED_TERMINAL = auto()
+              MERGE_OBSERVED_READ_ONLY = auto()
+          
+          class DispatchEvidence(Enum):
+              UNKNOWN = auto()
+              # Assert only by the trusted producer from separately authenticated evidence.
+              PRE_SEND_REFUSAL_VERIFIED = auto()
+          
+          @dataclass(frozen=True)
+          class Binding:
+              repo: int
+              pr: int
+              run: int
+              attempt: int
+              job: int
+              head: str
+              base: str
+              executor_actor_id: int
+          
+          @dataclass(frozen=True)
+          class Evidence:
+              binding: Binding
+              complete: bool
+              merged: bool
+              target: str
+              dispatch: DispatchEvidence = DispatchEvidence.UNKNOWN
+              actor_id: int | None = None
+              actor_verified: bool = False
+              merge_sha: str | None = None
+              observed_commit: str | None = None
+              parents: tuple[str, ...] = ()
+              reachable_from_target: bool = False
+          
+          def valid_sha(value: object) -> bool:
+              return isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) is not None and value != "0"*40
+          
+          def valid_binding(value: Binding) -> bool:
+              return (
+                  type(value) is Binding
+                  and all(type(n) is int and n > 0 for n in (value.repo, value.pr, value.run, value.attempt, value.job, value.executor_actor_id))
+                  and value.attempt == 1 and valid_sha(value.head) and valid_sha(value.base)
+                  and value.head != value.base
+              )
+          
+          def classify(expected: Binding, evidence: Evidence | None) -> Outcome:
+              """Never returns authorization or a retryable state. Does not authenticate inputs."""
+              unknown = Outcome.UNKNOWN_READ_ONLY
+              if not valid_binding(expected) or type(evidence) is not Evidence:
+                  return unknown
+              if not valid_binding(evidence.binding) or evidence.binding != expected:
+                  return unknown
+              if evidence.complete is not True or not valid_sha(evidence.target):
+                  return unknown
+          
+              if evidence.merged is False:
+                  no_merge_fields = (
+                      evidence.actor_id is None and evidence.actor_verified is False
+                      and evidence.merge_sha is None and evidence.observed_commit is None
+                      and evidence.parents == () and evidence.reachable_from_target is False
+                  )
+                  if (
+                      evidence.target == expected.base and no_merge_fields
+                      and evidence.dispatch is DispatchEvidence.PRE_SEND_REFUSAL_VERIFIED
+                  ):
+                      return Outcome.PRE_SEND_REFUSED_TERMINAL
+                  return unknown
+          
+              if evidence.merged is not True or evidence.dispatch is not DispatchEvidence.UNKNOWN:
+                  return unknown
+              if (
+                  evidence.actor_verified is True and type(evidence.actor_id) is int
+                  and evidence.actor_id == expected.executor_actor_id
+                  and valid_sha(evidence.merge_sha) and evidence.observed_commit == evidence.merge_sha
+                  and evidence.parents == (expected.base, expected.head)
+                  and evidence.reachable_from_target is True
+              ):
+                  return Outcome.MERGE_OBSERVED_READ_ONLY
+              return unknown
+          GN05_OBS_EOF
+          cat > test_observation.py <<'GN05_TEST_EOF'
+          from dataclasses import replace
+          import unittest
+          from observation import Binding, Evidence, DispatchEvidence as D, Outcome as O, classify
+          
+          B = Binding(1501343637, 1, 50206637881, 1, 154840608218, "a"*40, "b"*40, 77)
+          OPEN = Evidence(B, True, False, B.base)
+          REFUSED = replace(OPEN, dispatch=D.PRE_SEND_REFUSAL_VERIFIED)
+          MERGED = Evidence(B, True, True, "f"*40, actor_id=77, actor_verified=True,
+                            merge_sha="c"*40, observed_commit="c"*40,
+                            parents=(B.base,B.head), reachable_from_target=True)
+          
+          class ObservationTests(unittest.TestCase):
+              def test_synthetic_complete_merge_observation(self):
+                  self.assertIs(classify(B,MERGED), O.MERGE_OBSERVED_READ_ONLY)
+          
+              def test_distinguish_proven_refusal_from_unchanged_ref(self):
+                  self.assertIs(classify(B,REFUSED), O.PRE_SEND_REFUSED_TERMINAL)
+                  self.assertIs(classify(B,OPEN), O.UNKNOWN_READ_ONLY)
+          
+              def test_incomplete_or_inconsistent_data_denies(self):
+                  for value in (
+                      None, replace(OPEN, complete=1), replace(REFUSED, target="c"*40),
+                      replace(REFUSED, merge_sha="c"*40), replace(REFUSED, actor_id=77),
+                      replace(MERGED, merged=1), replace(MERGED, actor_verified=False),
+                      replace(MERGED, actor_verified=1), replace(MERGED, actor_id=78),
+                      replace(MERGED, observed_commit="f"*40), replace(MERGED, merge_sha=""),
+                      replace(MERGED, parents=(B.head,B.base)), replace(MERGED, parents=(B.base,)),
+                      replace(MERGED, parents=("d"*40,B.head)), replace(MERGED, reachable_from_target=False),
+                      replace(MERGED, dispatch=D.PRE_SEND_REFUSAL_VERIFIED),
+                  ):
+                      with self.subTest(value=value):
+                          self.assertIs(classify(B,value), O.UNKNOWN_READ_ONLY)
+          
+              def test_wrong_binding_denies_before_interpretation(self):
+                  for field, value in (
+                      ("repo",0), ("pr",True), ("pr",2), ("run",5), ("attempt",2), ("job",5),
+                      ("head","0"*40), ("head","d"*40), ("base","e"*40), ("executor_actor_id",78),
+                  ):
+                      with self.subTest(field=field,value=value):
+                          self.assertIs(classify(B, replace(MERGED,binding=replace(B,**{field:value}))), O.UNKNOWN_READ_ONLY)
+          
+              def test_no_send_or_retry_state_exists(self):
+                  self.assertEqual({v.name for v in O}, {
+                      "UNKNOWN_READ_ONLY", "PRE_SEND_REFUSED_TERMINAL", "MERGE_OBSERVED_READ_ONLY"
+                  })
+          
+          if __name__ == "__main__":
+              unittest.main()
+          GN05_TEST_EOF
+          python3 -I -c 'import sys,unittest;sys.path.insert(0,".");unittest.main(module="test_observation",verbosity=2)'
+          sha256sum observation.py test_observation.py

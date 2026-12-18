@@ -1,0 +1,46 @@
+name: GN-T11 keyless reviewer observation
+
+'on':
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn-t11-keyless-probe.yml]
+
+permissions: {}
+
+jobs:
+  validate-context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      OBS_REPOSITORY_ID: ${{ github.repository_id }}
+      OBS_ACTOR_ID: ${{ github.actor_id }}
+      OBS_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+    steps:
+      - name: Check laboratory and first-attempt binding
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SERVER_URL" == https://github.com ]]
+          [[ "$GITHUB_REPOSITORY" == solverit-gn04-lab/merge-executor-probe ]]
+          [[ "$OBS_REPOSITORY_ID" == 1501343637 ]]
+          [[ "$GITHUB_REF" == refs/heads/lab/gn05-commit-readback ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$OBS_ACTOR_ID" == 255721831 && "$OBS_TRIGGERING_ACTOR" == crgasparoto-br ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          printf 'CONTEXT_ONLY run=%s attempt=%s sha=%s actor_id=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$OBS_ACTOR_ID"
+
+  observe-review:
+    needs: validate-context
+    if: ${{ success() && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: gn-t11-keyless-review
+    steps:
+      - name: Record job reached without performing any operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          printf 'OBSERVATION_ONLY run=%s attempt=%s sha=%s; no authority or merge\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
