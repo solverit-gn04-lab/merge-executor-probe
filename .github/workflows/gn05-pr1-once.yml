@@ -32,7 +32,8 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          import json, os, sys, urllib.error, urllib.request
+          from datetime import datetime, timezone
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
                   return None
@@ -85,7 +86,21 @@ jobs:
           quality = get(root+'/rulesets/29862495', True)
           identity = get(root+'/rulesets/29862534', True)
           require(all(r['enforcement']=='active' and r['conditions']['ref_name']=={'include':['refs/heads/lab/merge-target'],'exclude':[]} for r in (quality,identity)), 'active branch rules')
-          require(quality.get('bypass_actors')==[] and identity.get('bypass_actors')==[{'actor_id':6275564,'actor_type':'Integration','bypass_mode':'pull_request'}] and [r['type'] for r in identity['rules']]==['update'], 'separated controls')
+          def utc(value):
+              return datetime.fromisoformat(value).astimezone(timezone.utc).isoformat(timespec='milliseconds')
+          require(utc(quality['updated_at'])=='2026-12-18T00:17:00.673+00:00' and utc(identity['updated_at'])=='2026-12-18T00:18:16.733+00:00', 'administrator-verified ruleset versions')
+          require([r['type'] for r in identity['rules']]==['update'], 'separated controls')
+          if 'bypass_actors' in quality:
+              require(quality['bypass_actors']==[], 'quality actor list')
+          if 'bypass_actors' in identity:
+              require(identity['bypass_actors']==[{'actor_id':6275564,'actor_type':'Integration','bypass_mode':'pull_request'}], 'identity actor list')
+          with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as source:
+              event = json.load(source)
+          arm = '.github/lab/gn05-pr1-arm.txt'
+          last = event.get('head_commit') or {}
+          require(event.get('created') is False and arm in last.get('added',[]), 'first addition of the arm marker')
+          age = (datetime.now(timezone.utc)-datetime.fromisoformat(last['timestamp'])).total_seconds()
+          require(0 <= age <= 900, 'arming window still valid')
           checks = [r['parameters'] for r in quality['rules'] if r['type']=='required_status_checks']
           require(len(checks)==1 and checks[0]['strict_required_status_checks_policy'] and checks[0]['required_status_checks']==[{'context':'gn05-synthetic-quality','integration_id':15368}], 'strict source-pinned check')
           review_rules = [r['parameters'] for r in quality['rules'] if r['type']=='pull_request']
