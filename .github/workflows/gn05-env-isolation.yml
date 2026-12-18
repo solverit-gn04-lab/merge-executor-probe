@@ -1,0 +1,27 @@
+name: GN05 environment isolation probe
+on:
+  push:
+    branches: [lab/executor-trusted, lab/executor-env-denied]
+permissions: {}
+jobs:
+  reference-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm synthetic repository and event
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = "solverit-gn04-lab/merge-executor-probe"
+          test "$GITHUB_EVENT_NAME" = "push"
+          printf 'Observed synthetic ref %s at %s
+' "$GITHUB_REF" "$GITHUB_SHA"
+  isolated-environment:
+    needs: reference-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: gn05-executor-isolated
+    steps:
+      - name: Record environment admission without secrets
+        run: |
+          printf 'Environment admitted %s at %s
+' "$GITHUB_REF" "$GITHUB_SHA"
