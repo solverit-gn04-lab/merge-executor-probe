@@ -13,8 +13,7 @@ jobs:
         run: |
           test "$GITHUB_REPOSITORY" = "solverit-gn04-lab/merge-executor-probe"
           test "$GITHUB_EVENT_NAME" = "push"
-          printf 'Observed synthetic ref %s at %s
-' "$GITHUB_REF" "$GITHUB_SHA"
+          echo "Observed synthetic ref $GITHUB_REF at $GITHUB_SHA"
   isolated-environment:
     needs: reference-baseline
     runs-on: ubuntu-latest
@@ -23,5 +22,4 @@ jobs:
     steps:
       - name: Record environment admission without secrets
         run: |
-          printf 'Environment admitted %s at %s
-' "$GITHUB_REF" "$GITHUB_SHA"
+          echo "Environment admitted $GITHUB_REF at $GITHUB_SHA"
