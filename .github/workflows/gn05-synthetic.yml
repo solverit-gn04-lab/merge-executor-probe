@@ -1,0 +1,24 @@
+name: GN05 synthetic quality
+on:
+  push:
+    branches: [lab/fixtures]
+  pull_request:
+    branches: [lab/merge-target]
+permissions: {}
+jobs:
+  synthetic-quality:
+    name: gn05-synthetic-quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate disposable scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "solverit-gn04-lab/merge-executor-probe"
+          case "$GITHUB_EVENT_NAME" in
+            push) test "$GITHUB_REF" = "refs/heads/lab/fixtures" ;;
+            pull_request) test "$GITHUB_BASE_REF" = "lab/merge-target" ;;
+            *) exit 1 ;;
+          esac
+          printf "Disposability check passed on %s\n" "$GITHUB_SHA"
