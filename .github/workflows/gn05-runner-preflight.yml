@@ -1,0 +1,98 @@
+name: GN05 runner primitives only
+on:
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn05-runner-preflight.yml]
+permissions: {}
+jobs:
+  primitives:
+    if: ${{ github.repository == 'solverit-gn04-lab/merge-executor-probe' && github.run_attempt == 1 }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    steps:
+      - name: Observe local primitives
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import ctypes
+          import errno
+          import json
+          import os
+          import platform
+          import select
+          import socket
+          import sqlite3
+          import subprocess
+          import sys
+          import tempfile
+
+          def require(value, label):
+              if not value:
+                  raise RuntimeError(label)
+
+          print(json.dumps(dict(python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+              image=os.getenv("ImageVersion"), kernel=platform.release(),
+              exact_offline_python=platform.python_version() == "3.13.5")), flush=True)
+          require(platform.system() == "Linux" and platform.machine() == "x86_64", "linux_x64")
+          lib = ctypes.CDLL("libseccomp.so.2")
+          lib.seccomp_init.argtypes = [ctypes.c_uint32]
+          lib.seccomp_init.restype = ctypes.c_void_p
+          for fn, args in (
+              ("seccomp_rule_add", [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]),
+              ("seccomp_load", [ctypes.c_void_p]),
+              ("seccomp_release", [ctypes.c_void_p]),
+              ("seccomp_syscall_resolve_name", [ctypes.c_char_p]),
+          ):
+              getattr(lib, fn).argtypes = args
+          lib.seccomp_release.restype = None
+          policy = lib.seccomp_init(0x7fff0000)
+          require(policy, "seccomp_init")
+          try:
+              syscall = lib.seccomp_syscall_resolve_name(b"socket")
+              require(syscall >= 0, "socket_syscall")
+              require(lib.seccomp_rule_add(policy, 0x00050000 | errno.EPERM, syscall, 0) == 0, "seccomp_rule")
+              require(lib.seccomp_load(policy) == 0, "seccomp_load")
+          finally:
+              lib.seccomp_release(policy)
+          for family in (socket.AF_INET, socket.AF_INET6):
+              try:
+                  with socket.socket(family):
+                      raise RuntimeError("socket_not_denied")
+              except OSError as exc:
+                  require(exc.errno == errno.EPERM, "unexpected_socket_error")
+
+          with subprocess.Popen([sys.executable, "-I", "-c", "raise SystemExit(0)"],
+                                stdin=subprocess.DEVNULL, close_fds=True) as proc:
+              fd = os.pidfd_open(proc.pid)
+              try:
+                  poller = select.poll()
+                  poller.register(fd, select.POLLIN)
+                  require(any(mask & select.POLLIN for _, mask in poller.poll(5000)), "pidfd_exit")
+              finally:
+                  os.close(fd)
+              require(proc.wait(timeout=5) == 0, "child_exit")
+
+          with tempfile.TemporaryDirectory() as wd:
+              path = os.path.join(wd, "synthetic.sqlite3")
+              with sqlite3.connect(path) as db:
+                  require(db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",), "journal_mode")
+                  db.execute("PRAGMA synchronous=FULL")
+                  db.execute("CREATE TABLE probe(n INTEGER NOT NULL)")
+                  db.execute("INSERT INTO probe VALUES(1)")
+              db.close()
+              with open(path, "rb") as handle:
+                  os.fsync(handle.fileno())
+              folder = os.open(wd, os.O_DIRECTORY | os.O_RDONLY)
+              try:
+                  os.fsync(folder)
+              finally:
+                  os.close(folder)
+              db = sqlite3.connect(path)
+              try:
+                  db.execute("INSERT INTO probe VALUES(2)")
+                  db.rollback()
+                  require(db.execute("SELECT n FROM probe").fetchall() == [(1,)], "rollback_readback")
+              finally:
+                  db.close()
+          print("PRIMITIVES_OK: seccomp_socket_deny,pidfd_exit,sqlite_commit_reopen_rollback,fsync")
+          PY
