@@ -1,0 +1,42 @@
+name: GN05 independent runner ref observation
+on:
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn05-ref-observation.yml]
+permissions: {}
+jobs:
+  observe:
+    if: ${{ github.repository == 'solverit-gn04-lab/merge-executor-probe' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    strategy:
+      fail-fast: false
+      matrix:
+        observer: [first, second]
+    env:
+      OBSERVER: ${{ matrix.observer }}
+    steps:
+      - name: Independently verify current and stale Git objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          ref=refs/heads/lab/gn05-commit-readback
+          upstream=https://github.com/solverit-gn04-lab/merge-executor-probe.git
+          previous=240e0921cf74480c18997095c2be497174395983
+          [[ "$GITHUB_REF" == "$ref" && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          safe_git() { env -i PATH=/usr/bin:/bin HOME="$dir" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git "$@"; }
+          read_head() { safe_git ls-remote --exit-code --refs "$upstream" "$ref" | cut -f1; }
+          before=$(read_head)
+          [[ "$before" == "$GITHUB_SHA" ]]
+          safe_git init --bare --quiet "$dir/repo"
+          safe_git -C "$dir/repo" fetch --quiet --depth=2 --no-tags "$upstream" "$ref:refs/heads/synthetic"
+          safe_git -C "$dir/repo" fsck --strict --no-dangling
+          fetched=$(safe_git -C "$dir/repo" rev-parse refs/heads/synthetic)
+          [[ "$fetched" == "$before" ]]
+          [[ "$(safe_git -C "$dir/repo" rev-list --parents -n 1 "$fetched")" == "$fetched $previous" ]]
+          safe_git -C "$dir/repo" cat-file -e "$previous^{commit}"
+          after=$(read_head)
+          [[ "$after" == "$before" && "$previous" != "$after" ]]
+          printf 'OBSERVATION_ONLY observer=%s attempt=%s current=%s stale_valid_but_not_current=%s\n' "$OBSERVER" "$GITHUB_RUN_ATTEMPT" "$after" "$previous"
