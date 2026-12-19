@@ -1,0 +1,90 @@
+name: GN05 SQLite transaction primitives
+on:
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn05-sqlite-transaction-probe.yml]
+permissions: {}
+jobs:
+  runtime:
+    if: ${{ github.repository == 'solverit-gn04-lab/merge-executor-probe' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Verify GitHub release bytes and exact offline runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          trap 'rm -rf -- "$root"' EXIT
+          url=https://github.com/actions/python-versions/releases/download/3.13.5-15601068749/python-3.13.5-linux-24.04-x64.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 100 --max-filesize 129234019 "$url" -o "$root/runtime.tar.gz"
+          test "$(wc -c < "$root/runtime.tar.gz")" = 129234019
+          echo "c12a003f80a8cb0df9fa15aee369ab5c9512976edff9405dded164e2c6922e1b  $root/runtime.tar.gz" | sha256sum -c
+          mkdir "$root/runtime"
+          tar --no-same-owner --no-same-permissions -xzf "$root/runtime.tar.gz" -C "$root/runtime"
+          test -x "$root/runtime/bin/python3.13"
+          env -i PATH=/usr/bin:/bin HOME="$root" LD_LIBRARY_PATH="$root/runtime/lib" EXPECTED_PREFIX="$root/runtime" RUNNER_IMAGE="${ImageVersion:-unknown}" \
+            "$root/runtime/bin/python3.13" -I -S - <<'PY'
+          import ctypes, errno, json, os, socket, sqlite3, sys
+          library = ctypes.CDLL('libseccomp.so.2')
+          library.seccomp_init.argtypes = [ctypes.c_uint32]
+          library.seccomp_init.restype = ctypes.c_void_p
+          library.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+          library.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+          library.seccomp_load.argtypes = [ctypes.c_void_p]
+          ctx = library.seccomp_init(0x7fff0000)
+          syscall = library.seccomp_syscall_resolve_name(b'socket')
+          assert ctx and syscall >= 0
+          assert library.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, syscall, 0) == 0
+          assert library.seccomp_load(ctx) == 0
+          for family in (socket.AF_INET, socket.AF_INET6):
+              try:
+                  with socket.socket(family):
+                      raise RuntimeError('socket_not_denied')
+              except OSError as error:
+                  assert error.errno == errno.EPERM
+          assert sys.version_info[:3] == (3, 13, 5)
+          assert os.path.realpath(sys.prefix) == os.environ['EXPECTED_PREFIX']
+          import json, subprocess, tempfile
+          assert sqlite3.sqlite_version == '3.45.1'
+          def connect(path):
+              db = sqlite3.connect(path, timeout=0, isolation_level=None)
+              assert db.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
+              db.execute('PRAGMA synchronous=FULL')
+              db.execute('PRAGMA foreign_keys=ON')
+              return db
+          with tempfile.TemporaryDirectory() as wd:
+              path = os.path.join(wd,'synthetic.sqlite')
+              a = connect(path)
+              a.executescript("CREATE TABLE budget(id INTEGER PRIMARY KEY, left_n INT CHECK(left_n>=0)); INSERT INTO budget VALUES(1,1); CREATE TABLE used(logical TEXT UNIQUE, slot INTEGER REFERENCES budget(id), kind TEXT); CREATE UNIQUE INDEX one_merge ON used(slot) WHERE kind='merge';")
+              b = connect(path)
+              a.execute('BEGIN IMMEDIATE')
+              a.execute('SAVEPOINT route')
+              a.execute('UPDATE budget SET left_n=0 WHERE id=1')
+              a.execute('ROLLBACK TO route')
+              a.execute('RELEASE route')
+              assert a.execute('SELECT left_n FROM budget').fetchone() == (1,)
+              try:
+                  b.execute('BEGIN IMMEDIATE')
+                  raise RuntimeError('concurrent_write_allowed')
+              except sqlite3.OperationalError as exc:
+                  assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+              assert a.execute('UPDATE budget SET left_n=left_n-1 WHERE id=1 AND left_n>=1').rowcount == 1
+              a.execute("INSERT INTO used VALUES('synthetic-a',1,'merge')")
+              a.commit()
+              b.execute('BEGIN IMMEDIATE')
+              assert b.execute('UPDATE budget SET left_n=left_n-1 WHERE id=1 AND left_n>=1').rowcount == 0
+              for token, slot, kind in [('synthetic-a',1,'read'),('synthetic-b',1,'merge'),('synthetic-c',2,'read')]:
+                  try:
+                      b.execute('INSERT INTO used VALUES(?,?,?)',(token,slot,kind))
+                  except sqlite3.IntegrityError:
+                      pass
+                  else:
+                      raise RuntimeError('constraint_missing')
+              b.rollback()
+              a.close()
+              b.close()
+              child = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA query_only=ON'); assert c.execute('SELECT left_n FROM budget').fetchone()==(0,); assert c.execute('SELECT COUNT(*) FROM used').fetchone()==(1,); assert c.execute('PRAGMA integrity_check').fetchone()==('ok',)"
+              subprocess.run([sys.executable,'-I','-S','-c',child,path],check=True,timeout=5)
+          print(json.dumps({'result':'TRANSACTION_PRIMITIVES_OK','checks':7,'sqlite':sqlite3.sqlite_version}))
+          PY
