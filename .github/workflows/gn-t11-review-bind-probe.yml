@@ -1,0 +1,99 @@
+name: GN-T11 reviewer binding window (observation only)
+
+'on':
+  push:
+    branches: [lab/gn05-commit-readback]
+    paths: [.github/workflows/gn-t11-review-bind-probe.yml]
+
+permissions: {}
+
+jobs:
+  verify-window-context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify exact disposable lab and initial attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SERVER_URL" == https://github.com ]]
+          [[ "$GITHUB_REPOSITORY" == solverit-gn04-lab/merge-executor-probe ]]
+          [[ "$GITHUB_REPOSITORY_ID" == 1501343637 ]]
+          [[ "$GITHUB_REF" == refs/heads/lab/gn05-commit-readback ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          python3 -I -c 'import json,os; p=json.load(open(os.environ["GITHUB_EVENT_PATH"])); assert p["before"]=="f89ebd727fa08ce65e0419bd3aa31a17c1be3c86" and p["after"]==os.environ["GITHUB_SHA"]'
+  observe-window:
+    needs: verify-window-context
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read exact public run window without any token
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import datetime, json, os, re, time, urllib.error, urllib.request
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          def read(op, path):
+              request = urllib.request.Request(
+                  "https://api.github.com/repos/solverit-gn04-lab/merge-executor-probe" + path,
+                  headers={"Accept":"application/vnd.github+json","User-Agent":"gn-t11-lab-window"},
+                  method="GET")
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(request, timeout=6) as response:
+                      print(json.dumps({"op":op,"http":response.status,"requestId":response.headers.get("x-github-request-id")}))
+                      data = response.read(262145)
+                      if len(data) > 262144:
+                          raise ValueError("response too large")
+                      return json.loads(data)
+              except urllib.error.HTTPError as error:
+                  print(json.dumps({"op":op,"http":error.code,"requestId":error.headers.get("x-github-request-id")}))
+                  raise SystemExit("INCONCLUSIVE: public read denied; do not retry")
+              except (OSError, ValueError):
+                  raise SystemExit("INCONCLUSIVE: response could not be verified; do not retry")
+          run_id = os.environ["GITHUB_RUN_ID"]
+          head = os.environ["GITHUB_SHA"]
+          if not re.fullmatch("[1-9][0-9]{0,19}",run_id) or not re.fullmatch("[0-9a-f]{40}",head):
+              raise SystemExit("INCONCLUSIVE: invalid runtime binding")
+          prefix="/actions/runs/"+run_id
+          qualified=None
+          for sample in range(2):
+              first=read("jobs-before",prefix+"/attempts/1/jobs?per_page=30")
+              pending=read("pending-environments",prefix+"/pending_deployments")
+              last=read("jobs-after",prefix+"/attempts/1/jobs?per_page=30")
+              def selected(payload):
+                  if not isinstance(payload,dict) or not isinstance(payload.get("jobs"),list) or payload.get("total_count")!=len(payload["jobs"]):
+                      raise SystemExit("INCONCLUSIVE: incomplete job inventory")
+                  return [j for j in payload["jobs"] if j.get("name")=="record-protected-step"]
+              a,b=selected(first),selected(last)
+              if not isinstance(pending,list) or any(not isinstance(p,dict) for p in pending):
+                  raise SystemExit("INCONCLUSIVE: invalid environment response")
+              e = [p.get("environment") for p in pending]
+              eligible=[i for i in e if isinstance(i,dict) and i.get("id")==31287309058 and i.get("name")=="gn-t11-keyless-review"]
+              if len(a)==len(b)==1 and len(eligible)==1:
+                  one,two=a[0],b[0]
+                  if (type(one.get("id")) is int and one["id"]==two.get("id")
+                      and all(x.get("run_id")==int(run_id) and x.get("run_attempt")==1 and x.get("head_sha")==head
+                              and x.get("status") in {"queued","waiting","pending","requested"}
+                              and x.get("conclusion") is None for x in (one,two))):
+                      qualified=one
+                      break
+              if sample==0:
+                  time.sleep(5)
+          if qualified is None:
+              raise SystemExit("INCONCLUSIVE: exact protected job was not observed pending")
+          print(json.dumps({"observation":"job_observed_pending_not_authorization",
+                            "runId":int(run_id),"attempt":1,"jobId":qualified["id"],"head":head,
+                            "environmentId":31287309058,"observedAt":datetime.datetime.now(datetime.timezone.utc).isoformat()}))
+          PY
+  record-protected-step:
+    needs: verify-window-context
+    runs-on: ubuntu-latest
+    environment: gn-t11-keyless-review
+    timeout-minutes: 2
+    steps:
+      - name: Record first protected step with no effect
+        shell: bash
+        run: |
+          printf 'first-protected-step run=%s attempt=%s sha=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
